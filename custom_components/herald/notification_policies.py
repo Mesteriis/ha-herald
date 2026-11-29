@@ -427,9 +427,9 @@ class NotificationPolicyManager:
             relative_path = str(path.relative_to(self.root.resolve()))
             for node in _walk_mappings(document, skip_service_data=True):
                 service = node.get("service", node.get("action"))
-                if service != "herald.notify":
+                if service != "herald.notify" and node.get("event") != "herald_notification":
                     continue
-                payload = node.get("data", node.get("data_template", {}))
+                payload = node.get("event_data", node.get("data", node.get("data_template", {})))
                 if not isinstance(payload, dict):
                     self.scan_issues.append({"file": relative_path, "reason": "dynamic_notify_data"})
                     continue
@@ -478,7 +478,7 @@ class NotificationPolicyManager:
     def _discover_delivery_routes(self) -> list[dict[str, Any]]:
         routes: list[dict[str, Any]] = []
         for path, document in self._documents.items():
-            if not any(node.get("service", node.get("action")) == "herald.notify" for node in _walk_mappings(document, skip_service_data=True)):
+            if not any(node.get("service", node.get("action")) == "herald.notify" or node.get("event") == "herald_notification" for node in _walk_mappings(document, skip_service_data=True)):
                 continue
             raw = _safe_read_text(path)
             if "selected_alert" not in raw and "selected_alert_notify" not in raw and "selected event" not in raw.lower():
@@ -850,7 +850,7 @@ def _load_config_documents(root: Path, issues: list[dict[str, str]]) -> dict[Pat
                 follow(child, source, structural=structural, seen=seen)
             return
         for key, child in value.items():
-            if str(key) in {"data", "data_template", "variables"}:
+            if str(key) in {"data", "data_template", "event_data", "variables"}:
                 # Service data includes are not needed for static registry discovery.
                 continue
             section = str(key).split(" ", maxsplit=1)[0]
@@ -903,7 +903,7 @@ def _walk_mappings(value: Any, seen: set[int] | None = None, *, skip_service_dat
         yield value
         children = (
             child for key, child in value.items()
-            if not skip_service_data or key not in {"data", "data_template", "variables"}
+            if not skip_service_data or key not in {"data", "data_template", "event_data", "variables"}
         )
     else:
         children = value

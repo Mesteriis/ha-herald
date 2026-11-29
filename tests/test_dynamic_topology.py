@@ -208,3 +208,27 @@ def test_select_entity_uses_live_options_for_new_characters() -> None:
     )
 
     assert entity.options == ["hestia", "domovoy", "nightwatch"]
+
+
+@pytest.mark.asyncio
+async def test_room_presence_tracks_configured_source_during_fallback(monkeypatch):
+    from custom_components.herald.binary_sensor import HeraldRoomPresenceBinarySensor
+
+    fallback = "switch.herald_room_living_room_presence"
+    source = "binary_sensor.room_selected_presence"
+    coordinator = _FakeCoordinator(_FakeControls({}), SimpleNamespace(room_sensors=lambda: {"living_room": fallback}))
+    coordinator.config = SimpleNamespace(presence={"room_sensors": {"Living Room": source, "office": "binary_sensor.desk"}})
+    sensor = HeraldRoomPresenceBinarySensor(coordinator, _FakeEntry(), "living_room")
+    subscriptions = {}
+
+    def track(hass, entities, callback):
+        subscriptions.update(dict.fromkeys(entities, callback))
+        return subscriptions.clear
+
+    writes = []
+    monkeypatch.setattr("custom_components.herald.binary_sensor.async_track_state_change_event", track)
+    monkeypatch.setattr(sensor, "async_write_ha_state", lambda: writes.append(True))
+    await sensor.async_added_to_hass()
+    assert set(subscriptions) == {fallback, source}
+    subscriptions[source](SimpleNamespace())
+    assert writes == [True]

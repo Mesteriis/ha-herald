@@ -9,9 +9,10 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_state_change_event
 
-from .const import DATA_COORDINATORS, DOMAIN, topology_signal
+from .const import CONF_ROOM_SENSORS, DATA_COORDINATORS, DOMAIN, topology_signal
 from .controls import room_presence_entity_id, room_presence_sensor_entity_id
 from .entity import HeraldCoordinatorEntity
+from .presence import canonical_room_name
 
 
 async def async_setup_entry(
@@ -74,6 +75,15 @@ class HeraldRoomPresenceBinarySensor(HeraldCoordinatorEntity, BinarySensorEntity
         source_entity = self.coordinator.presence.room_sensors().get(self._room_name)
         if source_entity:
             tracked.add(source_entity)
+        # The resolver returns a fallback while the real source is unavailable.
+        # Subscribe to the configured source too, so its recovery refreshes us.
+        tracked.update(
+            entity_id
+            for room_name, entity_id in self.coordinator.config.presence.get(
+                CONF_ROOM_SENSORS, {}
+            ).items()
+            if canonical_room_name(room_name) == self._room_name
+        )
         self.async_on_remove(
             async_track_state_change_event(
                 self.hass,

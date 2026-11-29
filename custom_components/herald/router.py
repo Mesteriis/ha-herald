@@ -14,6 +14,7 @@ from homeassistant.util import dt as dt_util
 
 from .actions import build_ack_action, build_snooze_action
 from .ai import HeraldAIClient
+from .audio_queue import AudioQueue
 from .channel_tts_hume import HeraldHumeTTSChannel
 from .const import (
     DEFAULT_PERSONALITY,
@@ -67,6 +68,7 @@ class HeraldRouter:
         self._dashboard_recorder = dashboard_recorder
         self._rule_checker = rule_checker
         self._hume_tts = HeraldHumeTTSChannel(hass)
+        self._audio = AudioQueue(self._audio_state, self._audio_report)
 
     async def async_setup(self) -> None:
         """Start channel-owned resources."""
@@ -74,7 +76,37 @@ class HeraldRouter:
 
     async def async_shutdown(self) -> None:
         """Release channel-owned resources after queued deliveries finish."""
+        await self._audio.async_shutdown()
         await self._hume_tts.async_shutdown()
+
+    def _audio_state(self, target: str) -> str:
+        state = self._hass.states.get(target)
+        if state is None or state.state in {"unknown", "unavailable", "off"}:
+            return "UNAVAILABLE"
+        alice = state.attributes.get("alice_state")
+        if alice is not None:
+            return "IDLE" if alice == "IDLE" else "SPEAKING" if alice == "SPEAKING" else "BUSY"
+        # Unknown completion signals fail closed instead of guessing from text length.
+        return "UNAVAILABLE"
+
+    def _audio_report(self, result: dict[str, Any]) -> None:
+        self._hass.bus.async_fire("herald_audio_delivery", result)
+        if result["status"] in {"error", "unconfirmed", "dropped"}:
+            _LOGGER.warning("Herald audio outcome: %s", result)
+
+    def _queue_audio(self, service: str, data: dict[str, Any], context: NotificationContext,
+                     before_send: Callable[[], Awaitable[str | None]] | None) -> dict[str, Any] | None:
+        if not self._config.presence.get("audio_queue_enabled", False):
+            return None
+        target = data.get("media_player_entity_id") or data.get("entity_id")
+        if not isinstance(target, str) or not target.startswith("media_player.") or "," in target:
+            return {"status": "dropped", "reason": "audio_target_not_concrete"}
+        async def send() -> Any:
+            if before_send is not None and (reason := await before_send()):
+                return {"status": "dropped", "reason": reason}
+            await self._async_call_service(service, data)
+        critical = SEVERITY_RANK.get(context.level, 0) >= SEVERITY_RANK["critical"]
+        return self._audio.submit(target, send, priority=0 if critical else 10, ttl=300 if critical else 120)
 
     async def async_route(
         self,
@@ -1470,8 +1502,8 @@ class HeraldRouter:
                 "flow": flow.name,
             }
 
-        if delivery_meta.get("status") == "dropped":
-            return delivery_meta
+        if delivery_meta.get("status") in {"dropped", "queued"}:
+            return {"channel": channel.name, "flow": flow.name, **delivery_meta}
 
         return {
             "channel": channel.name,
@@ -1532,6 +1564,9 @@ class HeraldRouter:
                         data.setdefault("cache", False)
                     if before_send is not None and (reason := await before_send()):
                         return {"channel": channel.name, "status": "dropped", "reason": reason, "flow": context.flow}
+                    queued = self._queue_audio(service, data, context, before_send)
+                    if queued is not None:
+                        return {"service": service, **queued}
                     await self._async_call_service(service, data)
                     result = {"service": service, "target_entity_id": entity_id,
                               "requested_room": desired_room, "target_kind": target.get("kind")}
@@ -1834,6 +1869,9 @@ class HeraldRouter:
             }
             if "language" in merged_data:
                 payload["language"] = merged_data["language"]
+            queued = self._queue_audio(service, payload, context, before_send)
+            if queued is not None:
+                return {"service": service, **queued}
             await self._async_call_service(service, payload)
             return {
                 "service": service,
@@ -1851,7 +1889,11 @@ class HeraldRouter:
             "message": spoken_message,
             "title": title,
         }
-        await self._async_call_service(service, self._tts_service_data(data))
+        data = self._tts_service_data(data)
+        queued = self._queue_audio(service, data, context, before_send)
+        if queued is not None:
+            return {"service": service, **queued}
+        await self._async_call_service(service, data)
         return {
             "service": service,
             "target_entity_id": target_entity_id,

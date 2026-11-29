@@ -168,9 +168,22 @@ class HeraldCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._reset_daily_counters_if_needed()
         await self._async_refresh_runtime_sources()
         await self._async_augment_runtime_config()
+        self._apply_notification_queue_policy()
         if self._sync_controls() or queue_state_reset:
             await self._store.async_save(self._state.to_dict())
         self._register_event_listeners()
+
+    def _apply_notification_queue_policy(self) -> None:
+        """Apply the owner-approved deployment defaults once, preserving later edits."""
+        marker = "notification_queue_policy_20261017"
+        if not self.config.presence.get("audio_queue_enabled") or marker in self._state.control_metadata:
+            return
+        for name in self.config.flows:
+            for prefix, value in (("flow_summary_window", 15), ("flow_dedup_window", 60), ("flow_cooldown", 0)):
+                key = f"{prefix}:{name}"
+                self._state.control_values[key] = value
+                self._state.control_metadata[key] = {"source": "runtime"}
+        self._state.control_metadata[marker] = {"source": "runtime"}
 
     async def async_apply_option_control_updates(self, options: dict[str, Any]) -> None:
         """Persist edited Options values before reloading the config entry."""
@@ -1919,11 +1932,20 @@ class HeraldCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self._event_unsubs:
             return
         self._event_unsubs = [
+            self.hass.bus.async_listen("herald_audio_delivery", self._async_handle_audio_delivery),
             self.hass.bus.async_listen(EVENT_MOBILE_ACTION, self._async_handle_mobile_action_event),
             self.hass.bus.async_listen(EVENT_MOBILE_CLEARED, self._async_handle_mobile_cleared_event),
             self.hass.bus.async_listen(EVENT_TELEGRAM_CALLBACK, self._async_handle_telegram_callback_event),
         ]
         self._notification_registry_tick_unsub = self._schedule_notification_registry_tick()
+
+    async def _async_handle_audio_delivery(self, event) -> None:
+        """Keep completion distinct from command acceptance in the trace journal."""
+        self._append_trace({"stage": "audio_delivery", **{
+            key: value for key, value in event.data.items()
+            if key in {"target_entity_id", "audio_job", "status", "reason", "error_type"}
+        }})
+        await self._async_persist_and_publish()
 
     def _schedule_notification_registry_tick(self):
         """Schedule the next background notification-registry refresh."""

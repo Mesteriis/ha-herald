@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import logging
 from typing import Any
 
 import voluptuous as vol
@@ -41,6 +42,22 @@ except ImportError:  # pragma: no cover - compatibility fallback for test/runtim
     SupportsResponse = None  # type: ignore[assignment]
 
 ServiceResponse = dict[str, Any]
+_LOGGER = logging.getLogger(__name__)
+
+
+async def _async_receive_notification(hass: HomeAssistant, data: dict[str, Any]) -> None:
+    """Event boundary: no notification failure propagates into its producer."""
+    try:
+        payload = dict(data)
+        payload.setdefault("immediately", payload.get("level") in {"critical", "security"})
+        if payload.get("level") in {"critical", "security"}:
+            payload.update(immediately=True, summarize=False)
+        payload = NOTIFY_SCHEMA(payload)
+        coordinator = _get_coordinator(hass, payload.get("entry_id"))
+        await coordinator.async_handle_service_notify(payload)
+    except Exception as err:
+        # Messages and transport errors can contain private contents or credentials.
+        _LOGGER.warning("Herald event rejected/failed: %s", type(err).__name__)
 
 NOTIFY_SCHEMA = vol.Schema(
     {
@@ -347,6 +364,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         supports_response=supports_optional,
     )
     hass.data.setdefault(DOMAIN, {})["services_registered"] = True
+    if "notification_event_unsub" not in hass.data[DOMAIN] and hasattr(hass, "bus"):
+        async def receive(event) -> None:
+            await _async_receive_notification(hass, event.data)
+        hass.data[DOMAIN]["notification_event_unsub"] = hass.bus.async_listen("herald_notification", receive)
 
 
 async def async_unload_services(hass: HomeAssistant) -> None:
@@ -354,6 +375,8 @@ async def async_unload_services(hass: HomeAssistant) -> None:
     coordinators = hass.data.get(DOMAIN, {}).get(DATA_COORDINATORS, {})
     if coordinators:
         return
+    if unsubscribe := hass.data.setdefault(DOMAIN, {}).pop("notification_event_unsub", None):
+        unsubscribe()
     hass.services.async_remove(DOMAIN, SERVICE_NOTIFY)
     hass.services.async_remove(DOMAIN, SERVICE_GENERATE_DASHBOARD)
     hass.services.async_remove(DOMAIN, SERVICE_SET_FLOW_STATE)
